@@ -1,6 +1,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 from math import isqrt
+from typing import Literal
 
 from ..diagnostics import ErrorCode, ValidationError
 from .matching import ExprEquation, PartialState
@@ -56,10 +57,19 @@ class DimSolveResult:
 
 
 @dataclass(frozen=True, slots=True)
-class _FinalizeState:
-    """Finalization result for one full input-segmentation candidate."""
+class EquationFinalization:
+    """Scalar solutions for one complete segmentation of the input shapes.
 
-    status: str
+    Parameters
+    ----------
+    status : {"ok", "inconsistent", "unresolved_pack", "unresolved_axis"}
+        Whether this segmentation yields bindings, contradicts a constraint,
+        or leaves a pack or scalar axis undetermined.
+    results : tuple[DimSolveResult, ...]
+        Candidate bindings for an "ok" segmentation, empty otherwise.
+    """
+
+    status: Literal["ok", "inconsistent", "unresolved_pack", "unresolved_axis"]
     results: tuple[DimSolveResult, ...] = ()
 
 
@@ -83,8 +93,26 @@ class EquationSolver:
         *,
         state: PartialState,
         solution_limit: int,
-    ) -> _FinalizeState:
-        """Resolve deferred equations and classify unresolved ambiguities."""
+    ) -> EquationFinalization:
+        """Resolve deferred equations for one segmentation.
+
+        Parameters
+        ----------
+        state : PartialState
+            Bindings and equations collected while matching the operands.
+        solution_limit : int
+            Maximum number of distinct scalar assignments needed by the search.
+
+        Returns
+        -------
+        EquationFinalization
+            Candidate bindings or the reason none are available.
+
+        Raises
+        ------
+        ValidationError
+            If solving exceeds the equation search budget.
+        """
         has_unresolved_pack = bool(self.pack_names - set(state.pack_sizes))
 
         base_bound = self._base_axis_bound(
@@ -98,17 +126,17 @@ class EquationSolver:
             limit=solution_limit,
         )
         if equation_solutions == []:
-            return _FinalizeState(status="inconsistent")
+            return EquationFinalization(status="inconsistent")
 
         if equation_solutions is None:
             if has_unresolved_pack:
-                return _FinalizeState(status="unresolved_pack")
-            return _FinalizeState(status="unresolved_axis")
+                return EquationFinalization(status="unresolved_pack")
+            return EquationFinalization(status="unresolved_axis")
 
         if has_unresolved_pack:
-            return _FinalizeState(status="unresolved_pack")
+            return EquationFinalization(status="unresolved_pack")
 
-        return _FinalizeState(
+        return EquationFinalization(
             status="ok",
             results=tuple(
                 DimSolveResult(
