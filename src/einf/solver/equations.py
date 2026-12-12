@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from math import isqrt
 from typing import Literal
@@ -77,8 +78,8 @@ class EquationFinalization:
 class EquationSolver:
     """Deferred scalar-equation resolver for one solver run."""
 
-    axis_names: set[str]
-    pack_names: set[str]
+    axis_names: AbstractSet[str]
+    pack_names: AbstractSet[str]
     shapes: tuple[tuple[int, ...], ...]
     work_limit: int = _DEFAULT_EQUATION_SEARCH_WORK_LIMIT
 
@@ -278,8 +279,8 @@ class EquationSolver:
         bound: int,
         budget: _EquationSearchBudget,
     ) -> Iterable[int]:
-        """Generate exact, divisor-derived, or bounded fallback candidates."""
-        singleton_constraints: list[set[int]] = []
+        """Use a common exact inverse before enumerating divisors or a range."""
+        exact: tuple[int] | None = None
         for equation in equations:
             if variable not in equation.variables:
                 continue
@@ -289,13 +290,14 @@ class EquationSolver:
                 current=current,
                 bound=bound,
             )
-            if candidates is not None:
-                singleton_constraints.append(set(candidates))
+            if candidates is None:
+                continue
+            if not candidates or (exact is not None and candidates != exact):
+                return ()
+            exact = candidates
 
-        if singleton_constraints:
-            allowed = set.intersection(*singleton_constraints)
-            yield from sorted(allowed)
-            return
+        if exact is not None:
+            return exact
 
         for equation in equations:
             if variable not in equation.variables:
@@ -307,12 +309,10 @@ class EquationSolver:
                 bound=bound,
                 budget=budget,
             )
-            if product_candidates is None:
-                continue
-            yield from product_candidates
-            return
+            if product_candidates is not None:
+                return product_candidates
 
-        yield from range(bound + 1)
+        return range(bound + 1)
 
     @staticmethod
     def _single_variable_candidates(
@@ -321,8 +321,8 @@ class EquationSolver:
         equation: ExprEquation,
         current: dict[str, int],
         bound: int,
-    ) -> tuple[int, ...] | None:
-        """Invert supported affine and pure-square single-variable equations."""
+    ) -> tuple[int] | tuple[()] | None:
+        """Return the unique inverse, an empty domain, or None if not invertible."""
         if any(name != variable and name not in current for name in equation.variables):
             return None
 
