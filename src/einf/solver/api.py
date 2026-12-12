@@ -2,12 +2,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import RLock
 
-from ..diagnostics import ErrorCode, ValidationError
 from ..signature import Signature
-from .equations import DimSolveResult, EquationSolver
-from .matching import PartialState, ShapeMatcher
-from .normalize import normalize_explicit_sizes, normalize_shape
-from .search import DimSearch
+from .equations import DimSolveResult
+from .search import DimensionAmbiguity, DimensionRequest
 
 _SOLVE_CACHE_MAX_ENTRIES = 4_096
 
@@ -20,15 +17,13 @@ class _SolveCacheKey:
     input_shapes: tuple[tuple[int, ...], ...]
     explicit_sizes: tuple[tuple[str, int], ...]
 
-
-@dataclass(frozen=True, slots=True)
-class _NormalizedSolveRequest:
-    """Canonical normalized inputs shared by feasibility and unique solving."""
-
-    cache_key: _SolveCacheKey
-    initial_state: PartialState
-    axis_names: set[str]
-    pack_names: set[str]
+    @classmethod
+    def from_request(cls, request: DimensionRequest, /) -> "_SolveCacheKey":
+        return cls(
+            request.signature,
+            request.input_shapes,
+            tuple(sorted(request.explicit_sizes)),
+        )
 
 
 class _SolveCache:
@@ -78,59 +73,6 @@ def _clone_solve_result(result: DimSolveResult) -> DimSolveResult:
 _SOLVE_CACHE = _SolveCache(max_entries=_SOLVE_CACHE_MAX_ENTRIES)
 
 
-def _normalize_solve_request(
-    signature: Signature,
-    input_shapes: tuple[tuple[int, ...], ...],
-    *,
-    explicit_sizes: dict[str, int] | None = None,
-) -> _NormalizedSolveRequest:
-    """Normalize one dimension-solving request to canonical search inputs."""
-    if len(input_shapes) != signature.input_arity:
-        raise ValueError(
-            f"expected {signature.input_arity} input shapes, got {len(input_shapes)}"
-        )
-
-    normalized_shapes = tuple(normalize_shape(shape) for shape in input_shapes)
-    axis_names = signature.axis_names()
-    pack_names = signature.pack_names()
-
-    initial_axis_sizes = normalize_explicit_sizes(
-        explicit_sizes=explicit_sizes,
-        axis_names=axis_names,
-        pack_names=pack_names,
-    )
-    return _NormalizedSolveRequest(
-        cache_key=_SolveCacheKey(
-            signature=signature,
-            input_shapes=normalized_shapes,
-            explicit_sizes=tuple(sorted(initial_axis_sizes.items())),
-        ),
-        initial_state=PartialState(
-            axis_sizes=initial_axis_sizes,
-            pack_sizes={},
-            equations=(),
-        ),
-        axis_names=axis_names,
-        pack_names=pack_names,
-    )
-
-
-def _build_dim_search(request: _NormalizedSolveRequest, /) -> DimSearch:
-    """Build mutable search state from one canonical solve request."""
-    cache_key = request.cache_key
-    return DimSearch(
-        signature=cache_key.signature,
-        normalized_shapes=cache_key.input_shapes,
-        initial_state=request.initial_state,
-        matcher=ShapeMatcher(),
-        equation_solver=EquationSolver(
-            axis_names=request.axis_names,
-            pack_names=request.pack_names,
-            shapes=cache_key.input_shapes,
-        ),
-    )
-
-
 def validate_dimensions(
     signature: Signature,
     input_shapes: tuple[tuple[int, ...], ...],
@@ -144,38 +86,69 @@ def validate_dimensions(
 
     Parameters
     ----------
-    signature
+    signature : Signature
         Transform signature to validate.
-    input_shapes
+    input_shapes : tuple[tuple[int, ...], ...]
         Concrete input tensor shapes in input-arity order.
-    explicit_sizes
+    explicit_sizes : dict[str, int] or None
         Optional pre-bound scalar axis sizes, equivalent to `.with_sizes(...)`.
 
     Raises
     ------
     ValidationError
-        If no consistent assignment exists.
+        If no consistent assignment exists or search exceeds its work limit.
     ValueError
         If input contracts are malformed.
     TypeError
         If argument types are invalid.
     """
-    request = _normalize_solve_request(
-        signature,
-        input_shapes,
-        explicit_sizes=explicit_sizes,
-    )
-    if _SOLVE_CACHE.contains(request.cache_key):
-        return
-    if _build_dim_search(request).has_feasible_assignment():
-        return
-    raise ValidationError(
-        code=ErrorCode.INCONSISTENT_DIMS,
-        message="inconsistent dims: dim solver found no valid assignment",
-        help="provide consistent non-negative dimensions and with_sizes bindings",
-        related=("dim solver",),
-        data={},
-    )
+    request = DimensionRequest(signature, input_shapes, explicit_sizes=explicit_sizes)
+    if not _SOLVE_CACHE.contains(_SolveCacheKey.from_request(request)):
+        request.validate()
+
+
+def resolve_dimensions(
+    signature: Signature,
+    input_shapes: tuple[tuple[int, ...], ...],
+    *,
+    explicit_sizes: dict[str, int] | None = None,
+) -> DimSolveResult | DimensionAmbiguity:
+    """Resolve an eager request that may still admit additional constraints.
+
+    Parameters
+    ----------
+    signature : Signature
+        Transform signature to solve.
+    input_shapes : tuple[tuple[int, ...], ...]
+        Concrete shapes in operand order.
+    explicit_sizes : dict[str, int] or None
+        Pre-bound scalar axis sizes.
+
+    Returns
+    -------
+    DimSolveResult or DimensionAmbiguity
+        Independent bindings or the reason they are not unique. Only unique
+        bindings enter the cache.
+
+    Raises
+    ------
+    ValidationError
+        If no assignment exists or the search exceeds its budget.
+    ValueError
+        If arity, axis names or sizes are invalid.
+    TypeError
+        If a shape or binding has the wrong type.
+    """
+    request = DimensionRequest(signature, input_shapes, explicit_sizes=explicit_sizes)
+    key = _SolveCacheKey.from_request(request)
+    cached = _SOLVE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    result = request.search().resolve()
+    if isinstance(result, DimSolveResult):
+        _SOLVE_CACHE.put(key=key, result=result)
+    return result
 
 
 def solve_dimensions(
@@ -188,11 +161,11 @@ def solve_dimensions(
 
     Parameters
     ----------
-    signature
+    signature : Signature
         Transform signature to solve.
-    input_shapes
+    input_shapes : tuple[tuple[int, ...], ...]
         Concrete input tensor shapes in input-arity order.
-    explicit_sizes
+    explicit_sizes : dict[str, int] or None
         Optional pre-bound scalar axis sizes, equivalent to `.with_sizes(...)`.
 
     Returns
@@ -203,25 +176,16 @@ def solve_dimensions(
     Raises
     ------
     ValidationError
-        If no valid assignment exists or assignment is ambiguous.
+        If the assignment is missing or ambiguous, or search exceeds its work limit.
     ValueError
         If input contracts are malformed.
     TypeError
         If argument types are invalid.
     """
-    request = _normalize_solve_request(
-        signature,
-        input_shapes,
-        explicit_sizes=explicit_sizes,
-    )
-    cache_key = request.cache_key
-    cached = _SOLVE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    result = _build_dim_search(request).run()
-    _SOLVE_CACHE.put(key=cache_key, result=result)
-    return _clone_solve_result(result)
+    result = resolve_dimensions(signature, input_shapes, explicit_sizes=explicit_sizes)
+    if isinstance(result, DimensionAmbiguity):
+        raise result.error()
+    return result
 
 
 __all__ = [

@@ -32,9 +32,9 @@ directory and sketches the dependency order.
 - **`shape/`** — compiled shape nodes and fast-path shape evaluators.
   Used by solver and plan specialization to go from symbolic axis
   expressions to concrete sizes at call time.
-- **`solver/`** — dimension solver. Given an `AxisSide` and an input
-  tensor shape, recover sizes for named axes. Consumes `axis/` and
-  `shape/` only.
+- **`solver/`** — checks a signature against input shapes and explicit
+  sizes. `search.py` starts a fresh search for each feasibility or
+  uniqueness check. `api.py` owns the eager cache of unique solutions.
 
 ## Reducer and backend
 

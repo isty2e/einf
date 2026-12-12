@@ -326,6 +326,19 @@ def test_solver_classifies_repeated_factor_product_with_bounded_divisor_work() -
         search.run()
 
 
+@pytest.mark.parametrize("value", [0, 3])
+def test_agreeing_inverses_cost_one_candidate(value: int) -> None:
+    (h,) = axes("h")
+    signature = Signature(inputs=(ax[2 * h], ax[h + 1]), outputs=(ax[h],))
+    search = _build_search_with_work_limit(
+        signature,
+        input_shapes=((2 * value,), (value + 1,)),
+        work_limit=1,
+    )
+
+    assert search.run().axis_sizes == {"h": value}
+
+
 def test_solver_rejects_conflicting_affine_constraints_without_search() -> None:
     (h,) = axes("h")
     sig = Signature(
