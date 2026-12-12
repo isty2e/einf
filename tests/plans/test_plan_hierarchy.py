@@ -4,12 +4,13 @@ from typing import ClassVar
 import pytest
 
 import einf.steps.reduce.step as reduce_step_module
-from einf import ax, axes
+from einf import ax, axes, einop, packs, reduce
 from einf.axis import AxisSide, AxisTerms
 from einf.backend import BACKEND_RESOLVER, BackendProfile
 from einf.ir import LoweringSignature
 from einf.lowering import DefaultLoweringProgram, StaticLoweringProgram
 from einf.plans.abstract import AbstractPlan
+from einf.plans.fusion import discover_step_fusions
 from einf.plans.runners import RouteRunnerKernel, StepChainRunnerKernel
 from einf.plans.scoring import SymbolicPlanScore
 from einf.plans.symbolic import SymbolicPlan
@@ -663,6 +664,56 @@ def test_reduce_symbolic_specialization_builds_runtime_program_taxonomy(
     assert isinstance(callable_runtime, ReduceRuntimeStep)
     assert isinstance(callable_runtime.program, ReduceRuntimeProgram)
     assert isinstance(callable_runtime.program, DynamicReduceRuntimeProgram)
+
+
+def test_reduction_plan_keys_pack_bindings_by_original_shape() -> None:
+    np = pytest.importorskip("numpy")
+    left, right = packs("left", "right")
+    (marker,) = axes("marker")
+    op = reduce(ax[left, marker, right], ax[right, left]).with_sizes(marker=3)
+    plan = op.abstract_plan.symbolic_candidates[0]
+    source = np.arange(12).reshape(3, 2, 2)
+    profile = BACKEND_RESOLVER.resolve(source, op_name="reduce")
+    first = RuntimeSpecializationContext((source.shape,), profile)
+    first_steps = plan.specialize(first)
+    for position in (0, 1, 0):
+        tensor = np.moveaxis(source, 0, position)
+        context = RuntimeSpecializationContext((tensor.shape,), profile)
+        assert (plan.specialize(context) is first_steps) == (position == 0)
+        matrix = source.sum(axis=0)
+        expected = matrix.T if position == 1 else matrix
+        np.testing.assert_array_equal(plan.execute(context, (tensor,))[0], expected)
+        np.testing.assert_array_equal(
+            plan.execute_single_output(context, (tensor,)), expected
+        )
+
+
+def test_reduce_repeat_fusion_uses_original_size_and_permuted_intermediate() -> None:
+    np = pytest.importorskip("numpy")
+    b, n, d, j = axes("b", "n", "d", "j")
+    fixed = einop(ax[b, n, d], ax[n, b, j]).with_sizes(j=2).reduce_by("max")
+    derived = einop(ax[b, n, d], ax[n, b, d + d]).reduce_by("max")
+    assert not fixed.abstract_plan.specialization_depends_on_input_shapes(1)
+    assert derived.abstract_plan.specialization_depends_on_input_shapes(1)
+
+    plan = derived.abstract_plan.symbolic_candidates[0]
+    for depth in (4, 5, 4):
+        tensor = np.arange(6 * depth).reshape(2, 3, depth)
+        context = RuntimeSpecializationContext(
+            (tensor.shape,), BACKEND_RESOLVER.resolve(tensor, op_name="einop")
+        )
+        steps = plan.specialize(context)
+        (fusion,) = discover_step_fusions(steps)
+        assert (fusion.start, fusion.stop) == (1, 3)
+        matrix = tensor.max(axis=-1).T
+        expected = np.repeat(matrix[:, :, None], 2 * depth, axis=-1)
+        reduced = steps[0].run_unary(tensor)
+        np.testing.assert_array_equal(fusion.tuple_runner((reduced,))[0], expected)
+        np.testing.assert_array_equal(
+            plan.execute_single_output(context, (tensor,)), expected
+        )
+        np.testing.assert_array_equal(derived(tensor), expected)
+        np.testing.assert_array_equal(fixed(tensor), expected[:, :, :2])
 
 
 def test_symbolic_plan_execute_caches_step_specialization_per_runtime_key() -> None:

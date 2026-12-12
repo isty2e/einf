@@ -1,6 +1,14 @@
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 
-from einf.axis import Axis, AxisPack, AxisTerms, ScalarAxisTermBase, ScalarAxisTerms
+from einf.axis import (
+    Axis,
+    AxisExpr,
+    AxisPack,
+    AxisTerms,
+    ScalarAxisTermBase,
+    ScalarAxisTerms,
+)
 from einf.diagnostics import ErrorCode, ValidationError
 from einf.signature import Signature
 from einf.solver import solve_dimensions
@@ -24,6 +32,106 @@ class RuntimeExecutionContext:
     lhs_terms: tuple[ScalarAxisTerms, ...]
     rhs_terms: tuple[ScalarAxisTerms, ...]
     pack_ranks: tuple[tuple[str, int], ...]
+
+    @staticmethod
+    def after_reduction(
+        *,
+        original_terms: AxisTerms,
+        input_shapes: tuple[tuple[int, ...], ...],
+        signature: Signature,
+        explicit_sizes: dict[str, int],
+    ) -> "RuntimeExecutionContext":
+        """Resolve a unary consumer before reduction erases its axis boundaries.
+
+        Parameters
+        ----------
+        original_terms : AxisTerms
+            Input terms before the first reduction.
+        input_shapes : tuple[tuple[int, ...], ...]
+            Shape key of the original unary operation.
+        signature : Signature
+            Consumer signature, with surviving terms in their current order.
+        explicit_sizes : dict[str, int]
+            Size bindings of the enclosing operation.
+
+        Returns
+        -------
+        RuntimeExecutionContext
+            Expanded consumer terms with the original scalar and pack bindings.
+
+        Raises
+        ------
+        ValidationError
+            Required dimensions are ambiguous or inconsistent.
+        ValueError
+            The projection is not unary.
+        """
+        if len(input_shapes) != 1 or signature.input_arity != 1:
+            raise ValueError("reduction projection requires a unary input")
+
+        constraints = _reduction_constraints(
+            original_terms, input_shapes[0], signature, explicit_sizes
+        )
+        terms, shape = next(constraints)
+        while True:
+            source = Signature(inputs=(terms,), outputs=signature.outputs)
+            try:
+                resolved = build_runtime_execution_context(
+                    signature=source,
+                    tensors=(),
+                    input_shapes=(shape,),
+                    explicit_sizes=source.filter_explicit_sizes(explicit_sizes),
+                )
+            except ValidationError as error:
+                if error.code != ErrorCode.AMBIGUOUS_DIMS:
+                    raise
+                additional = next(constraints, None)
+                if additional is None:
+                    raise
+                terms, shape = additional
+            else:
+                break
+        surviving = expand_pack_terms(
+            signature.inputs[0], resolved.pack_sizes, resolved.axis_sizes
+        )
+        return replace(resolved, lhs_terms=(surviving,))
+
+
+def _reduction_constraints(
+    terms: AxisTerms,
+    shape: tuple[int, ...],
+    consumer: Signature,
+    explicit_sizes: dict[str, int],
+) -> Iterator[tuple[AxisTerms, tuple[int, ...]]]:
+    """Add linked constraints only if surviving terms cannot resolve the consumer."""
+    if len(terms) != len(shape) or any(isinstance(term, AxisPack) for term in terms):
+        # Even a removed term can determine where one pack ends and another starts.
+        yield terms, shape
+        return
+
+    # The operation has checked feasibility. A discarded expression such as a+b
+    # need not have a unique decomposition unless later axes depend on it.
+    known = explicit_sizes.keys() | {
+        term.name for term in terms if isinstance(term, Axis)
+    }
+    needed = consumer.axis_names() - known
+    equations = {
+        index: term.axis_names() - known
+        for index, term in enumerate(terms)
+        if isinstance(term, AxisExpr) and term not in consumer.inputs[0]
+    }
+    while True:
+        yield (
+            AxisTerms(
+                tuple(term for i, term in enumerate(terms) if i not in equations)
+            ),
+            tuple(dim for i, dim in enumerate(shape) if i not in equations),
+        )
+        connected = [index for index, names in equations.items() if names & needed]
+        if not connected:
+            return
+        for index in connected:
+            needed.update(equations.pop(index))
 
 
 def _pack_axis_name(pack_name: str, index: int) -> str:

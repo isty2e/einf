@@ -285,6 +285,34 @@ def test_layout_normalization_supports_ordered_reducer_phases() -> None:
     np.testing.assert_array_equal(op(tensor), output_layout(expected))
 
 
+def test_layout_normalization_preserves_reduction_bindings_across_reshape() -> None:
+    h, w, n, d, k = axes("h", "w", "n", "d", "k")
+    broadcast = einop(ax[h * w, d], ax[w * h, d + d]).with_sizes(h=2)
+    configured = broadcast.with_sizes(d=3).reduce_by("max")
+    dependent = (
+        einop(ax[h * w, n, n + d, k], ax[w * h, k])
+        .with_sizes(h=2)
+        .reduce_by((ax[n], "sum"), (ax[n + d], np.max))
+    )
+    independent = (
+        einop(ax[h * w, k, n + n, d], ax[w * h, d])
+        .with_sizes(h=2)
+        .reduce_by((ax[k], "sum"), (ax[n + n], np.max))
+    )
+    for width in (3, 4, 3):
+        tensor = np.arange(6 * width).reshape(2 * width, 3)
+        matrix = tensor.reshape(2, width, 3).transpose(1, 0, 2)
+        for op, reduced in ((broadcast, matrix.sum(-1)), (configured, matrix.max(-1))):
+            expected = np.repeat(reduced.reshape(-1, 1), 6, axis=1)
+            np.testing.assert_array_equal(op(tensor), expected)
+
+        values = np.arange(2 * width * 3 * 4 * 2).reshape(2 * width, 3, 4, 2)
+        result = values.sum(axis=1).max(axis=1).reshape(2, width, 2)
+        expected = result.transpose(1, 0, 2).reshape(-1, 2)
+        np.testing.assert_array_equal(dependent(values), expected)
+        np.testing.assert_array_equal(independent(values), expected)
+
+
 def test_layout_normalization_reorders_additive_composite_factor() -> None:
     h, w, d = axes("h", "w", "d")
     tensor = np.arange(20)

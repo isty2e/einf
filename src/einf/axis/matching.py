@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from einf.axis import Axis, AxisExpr, AxisInt, ScalarAxisTerms, term_size
+from einf.axis import Axis, AxisExpr, AxisInt, AxisTerms, ScalarAxisTerms, term_size
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +12,37 @@ class AtomicAxisToken:
 
 
 PieceMapping = tuple[int | None, ...]
+
+
+def resolve_axis_permutation(
+    lhs_terms: AxisTerms, rhs_terms: AxisTerms
+) -> tuple[int, ...] | None:
+    """Match complete terms by identity, independently of their extents.
+
+    Parameters
+    ----------
+    lhs_terms : AxisTerms
+        Input terms, one per position to permute.
+    rhs_terms : AxisTerms
+        Output terms at the same level of expansion.
+
+    Returns
+    -------
+    tuple[int, ...] or None
+        Input positions in output order, or None without a unique bijection.
+    """
+    if len(lhs_terms) != len(rhs_terms):
+        return None
+    positions = {term.stable_token(): index for index, term in enumerate(lhs_terms)}
+    if len(positions) != len(lhs_terms):
+        return None
+    permutation: list[int] = []
+    for term in rhs_terms:
+        index = positions.pop(term.stable_token(), None)
+        if index is None:
+            return None
+        permutation.append(index)
+    return tuple(permutation)
 
 
 def scalar_terms_to_atomic_tokens(
@@ -149,5 +180,6 @@ __all__ = [
     "AtomicAxisToken",
     "PieceMapping",
     "collect_axis_mappings",
+    "resolve_axis_permutation",
     "scalar_terms_to_atomic_tokens",
 ]

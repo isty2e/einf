@@ -1,7 +1,11 @@
 from dataclasses import dataclass
 
-from einf.axis import AxisSide, expand_products_for_terms
-from einf.axis.matching import collect_axis_mappings, scalar_terms_to_atomic_tokens
+from einf.axis import AxisSide, AxisTerms, expand_products_for_terms
+from einf.axis.matching import (
+    collect_axis_mappings,
+    resolve_axis_permutation,
+    scalar_terms_to_atomic_tokens,
+)
 from einf.backend import (
     ArrayNamespace,
     BackendArrayOps,
@@ -15,7 +19,11 @@ from einf.steps.base import (
     SymbolicStep,
     SymbolicStepScore,
 )
-from einf.steps.context import PlanSelectionContext, build_runtime_execution_context
+from einf.steps.context import (
+    PlanSelectionContext,
+    RuntimeExecutionContext,
+    build_runtime_execution_context,
+)
 from einf.tensor_types import TensorLike
 
 from .base import AxisSideSymbolicStep
@@ -214,10 +222,32 @@ class PermuteSymbolicStep(SymbolicStep[PermuteSymbolicProgram]):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AxisPermuteSymbolicStep(AxisSideSymbolicStep[AxisPermuteSymbolicProgram]):
-    """Symbolic permute step resolved from canonical axis sides at specialize time."""
+    """Resolve the permutation of a unary operand during specialization.
+
+    Parameters
+    ----------
+    lhs : AxisSide
+        Operand axes in their current order.
+    rhs : AxisSide
+        Requested axis order.
+    program : AxisPermuteSymbolicProgram
+        Input and output sides with their size constraints.
+    explicit_sizes_items : tuple[tuple[str, int], ...]
+        Size bindings of the enclosing operation.
+    name : str
+        Step label for plan rendering.
+    reduction_input : AxisTerms or None
+        Original input terms for reordering whole axes after reduction.
+
+    Raises
+    ------
+    ValueError
+        The step is not unary or its sides or sizes disagree with the program.
+    """
 
     program: AxisPermuteSymbolicProgram
     name: str = "permute"
+    reduction_input: AxisTerms | None = None
 
     def __post_init__(self) -> None:
         AxisSideSymbolicStep.__post_init__(self)
@@ -238,13 +268,33 @@ class AxisPermuteSymbolicStep(AxisSideSymbolicStep[AxisPermuteSymbolicProgram]):
         /,
     ) -> RuntimeStep:
         signature = Signature(inputs=self.program.lhs, outputs=self.program.rhs)
-        signature_explicit_sizes = signature.filter_explicit_sizes(
-            dict(self.program.explicit_sizes_items)
-        )
+        explicit_sizes = dict(self.program.explicit_sizes_items)
+        if self.reduction_input is not None:
+            normalized = RuntimeExecutionContext.after_reduction(
+                original_terms=self.reduction_input,
+                input_shapes=context.input_shapes,
+                signature=signature,
+                explicit_sizes=explicit_sizes,
+            )
+            permutation = resolve_axis_permutation(
+                normalized.lhs_terms[0], normalized.rhs_terms[0]
+            )
+            if permutation is None:
+                raise ValidationError(
+                    code=ErrorCode.AMBIGUOUS_DIMS,
+                    message="ambiguous dims: surviving axes have no unique permutation",
+                    help="give repeated axes distinct names before reordering",
+                    related=("permute lowering",),
+                    data={"operation": "rearrange"},
+                )
+            return PermuteSymbolicStep(
+                name=self.name, program=build_permute_symbolic_program(permutation)
+            ).specialize(context)
+
         normalized = build_runtime_execution_context(
             signature=signature,
             tensors=(),
-            explicit_sizes=signature_explicit_sizes,
+            explicit_sizes=signature.filter_explicit_sizes(explicit_sizes),
             input_shapes=context.input_shapes,
         )
         lhs_terms = expand_products_for_terms(normalized.lhs_terms[0])

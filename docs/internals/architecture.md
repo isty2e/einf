@@ -103,6 +103,21 @@ Step-consumed context and scoring helpers live under `steps/`:
 - `steps/scoring.py`: primitive shape/scoring helpers used by concrete steps.
 - `plans/scoring.py`: plan-level `SymbolicPlanScore` only.
 
+#### Axis bindings after a reduction
+
+Consider `reduce(ax[left, marker, right], ax[right, left]).with_sizes(marker=3)`,
+where `left` and `right` are packs. Both `(3, 2, 2)` and `(2, 3, 2)` reduce to
+`(2, 2)`. In the first case the left pack is empty, so the result is already
+in order. In the second case each pack has one axis, so the result needs a
+transpose. A separate `rearrange` call on the matrix cannot recover that split.
+
+Lowering records the original input terms on steps that need them. Specialization
+uses the original shape to recover the pack split or a dimension needed by a
+later expression, then binds positions in the order the step receives them.
+The cache key includes the original shape for those steps. Fixed permutations
+and reductions with fixed axis positions can still share a runner across shapes.
+Each reduction checks its actual output before the next step runs.
+
 ### RuntimeStep
 
 `RuntimeStep` lives in `steps/base.py` and concrete step packages. It is one

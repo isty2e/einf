@@ -6,6 +6,7 @@ from einf.axis import (
     AxisInt,
     AxisTerms,
     ScalarAxisTerms,
+    term_size,
 )
 from einf.shape import (
     compile_fast_shape_eval_fn,
@@ -33,10 +34,59 @@ def build_expand_symbolic_program(
     )
 
 
+def compile_bound_expand(
+    lhs_terms: ScalarAxisTerms,
+    rhs_terms: ScalarAxisTerms,
+    axis_sizes: dict[str, int],
+) -> tuple[ExpandSymbolicProgram, tuple[int, ...]] | None:
+    """Compile solved extents without treating equal-sized axes as interchangeable.
+
+    Parameters
+    ----------
+    lhs_terms : ScalarAxisTerms
+        Physical input axes in the order consumed by expand.
+    rhs_terms : ScalarAxisTerms
+        Requested output axes, including inserted dimensions.
+    axis_sizes : dict[str, int]
+        Scalar sizes established by the dimension solver.
+
+    Returns
+    -------
+    tuple[ExpandSymbolicProgram, tuple[int, ...]] or None
+        Executable expand and output shape, or None for unresolved terms.
+    """
+    mapping = _build_output_to_input(lhs_terms=lhs_terms, rhs_terms=rhs_terms)
+    try:
+        input_shape = tuple(term_size(term, axis_sizes) for term in iter(lhs_terms))
+        target_shape = tuple(term_size(term, axis_sizes) for term in iter(rhs_terms))
+    except KeyError:
+        return None
+    if any(dim < 0 for dim in (*input_shape, *target_shape)):
+        return None
+
+    bound_lhs = AxisTerms.from_spec(input_shape)
+    bound_rhs = AxisTerms.from_spec(target_shape)
+    if mapping is None:
+        # Different expressions can still match by value after solving.
+        program = build_expand_symbolic_program(bound_lhs, bound_rhs)
+    else:
+        program = ExpandSymbolicProgram(
+            lhs_terms=bound_lhs,
+            rhs_terms=bound_rhs,
+            compiled=_compile_expand_program(
+                lhs_terms=bound_lhs, rhs_terms=bound_rhs, output_to_input_value=mapping
+            ),
+        )
+    if program.compiled is None:
+        return None
+    return program, target_shape
+
+
 def _compile_expand_program(
     *,
     lhs_terms: AxisTerms,
     rhs_terms: AxisTerms,
+    output_to_input_value: tuple[int | None, ...] | None = None,
 ) -> ExpandCompiledProgram | None:
     try:
         scalar_lhs_terms = ScalarAxisTerms.from_spec(lhs_terms)
@@ -47,10 +97,11 @@ def _compile_expand_program(
     if not scalar_lhs_terms.is_shape_bindable():
         return None
 
-    output_to_input_value = _build_output_to_input(
-        lhs_terms=scalar_lhs_terms,
-        rhs_terms=scalar_rhs_terms,
-    )
+    if output_to_input_value is None:
+        output_to_input_value = _build_output_to_input(
+            lhs_terms=scalar_lhs_terms,
+            rhs_terms=scalar_rhs_terms,
+        )
     if output_to_input_value is None:
         return None
 
@@ -153,4 +204,5 @@ def _build_output_to_input(
 
 __all__ = [
     "build_expand_symbolic_program",
+    "compile_bound_expand",
 ]

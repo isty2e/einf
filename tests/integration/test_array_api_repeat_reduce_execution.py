@@ -19,6 +19,7 @@ from einf import (
     ax,
     axes,
     packs,
+    rearrange,
     reduce,
     repeat,
 )
@@ -728,6 +729,194 @@ def test_reduce_reorders_remaining_axes_to_rhs_order() -> None:
 
     expected = np.transpose(np.sum(tensor, axis=1), (1, 0))
     np.testing.assert_array_equal(result, expected)
+
+
+def test_reduce_permutation_uses_surviving_pack_rank() -> None:
+    (tail,) = packs("tail")
+    n, d = axes("n", "d")
+    op = reduce(ax[tail, n, d], ax[n, tail])
+
+    for shape in ((2, 3, 4), (3, 4), (2, 5, 3, 4), (2, 3, 4)):
+        tensor = np.arange(np.prod(shape)).reshape(shape)
+        expected = np.moveaxis(tensor.sum(axis=-1), -1, 0)
+        np.testing.assert_array_equal(op(tensor), expected)
+
+
+def test_reduce_permutation_preserves_whole_expression_axes() -> None:
+    (tail,) = packs("tail")
+    b, n, d = axes("b", "n", "d")
+    product = reduce(ax[b, n * d, n], ax[n * d, b])
+    tensor = np.arange(60).reshape(5, 6, 2)
+    np.testing.assert_array_equal(product(tensor), tensor.sum(axis=-1).T)
+
+    equal_extents = reduce(ax[tail, n + n, d + d, b], ax[d + d, n + n, tail])
+    for shape in ((5, 6, 6, 2), (6, 6, 2), (5, 6, 6, 2)):
+        tensor = np.arange(np.prod(shape)).reshape(shape)
+        np.testing.assert_array_equal(equal_extents(tensor), tensor.sum(axis=-1).T)
+
+
+def test_reduce_pack_split_survives_marker_removal_only_inside_one_op() -> None:
+    left, right = packs("left", "right")
+    (marker,) = axes("marker")
+    calls: list[tuple[int, ...]] = []
+
+    def observed(tensor: NDArray, *, axis: tuple[int, ...]) -> NDArray:
+        calls.append(axis)
+        return tensor.sum(axis=axis)
+
+    base = reduce(ax[left, marker, right], ax[right, left]).with_sizes(marker=3)
+    op = base.reduce_by(observed)
+    source = np.arange(12).reshape(3, 2, 2)
+    matrix = source.sum(axis=0)
+    for position in (0, 1, 2, 1):
+        tensor = np.moveaxis(source, 0, position)
+        expected = matrix.T if position == 1 else matrix
+        np.testing.assert_array_equal(base(tensor), expected)
+        np.testing.assert_array_equal(op(tensor), expected)
+
+    with pytest.raises(ValidationError) as standalone:
+        rearrange(ax[left, right], ax[right, left])(matrix)
+    assert standalone.value.code == ErrorCode.AMBIGUOUS_DIMS.value
+
+    for shape, code in (
+        ((3, 3, 2), ErrorCode.AMBIGUOUS_DIMS),
+        ((2, 2, 2), ErrorCode.INCONSISTENT_DIMS),
+    ):
+        with pytest.raises(ValidationError) as error:
+            op(np.ones(shape))
+        assert error.value.code == code.value
+
+    np.testing.assert_array_equal(op(source), matrix)
+    assert calls == [(0,), (1,), (2,), (1,), (0,)]
+
+
+def test_reduce_phases_preserve_pack_positions_without_replaying_a_reducer() -> None:
+    left, right = packs("left", "right")
+    marker, d = axes("marker", "d")
+    calls: list[tuple[int, ...]] = []
+
+    def observed(tensor: NDArray, *, axis: tuple[int, ...]) -> NDArray:
+        calls.append(axis)
+        return tensor.sum(axis=axis)
+
+    base = reduce(ax[left, marker, right, d], ax[left, right]).with_sizes(marker=3)
+    op = base.reduce_by((ax[marker], observed), (ax[d], "max"))
+    reverse = base.reduce_by((ax[d], "max"), (ax[marker], observed))
+    source = np.arange(120).reshape(3, 2, 5, 4)
+    source[1] = source[1, :, :, ::-1]
+    for position in (1, 0, 2, 1):
+        tensor = np.moveaxis(source, 0, position)
+        np.testing.assert_array_equal(op(tensor), source.sum(axis=0).max(axis=-1))
+        np.testing.assert_array_equal(reverse(tensor), source.max(axis=-1).sum(axis=0))
+        assert calls == [(position,), (position,)]
+        calls.clear()
+
+    with pytest.raises(ValidationError) as error:
+        op(np.ones((3, 3, 5, 4)))
+    assert error.value.code == ErrorCode.AMBIGUOUS_DIMS.value
+    assert not calls
+    np.testing.assert_array_equal(op(source), source.sum(axis=0).max(axis=-1))
+    assert calls == [(0,)]
+
+
+def test_reduce_later_phase_can_consume_an_empty_or_multi_axis_pack() -> None:
+    left, right = packs("left", "right")
+    (marker,) = axes("marker")
+    op = (
+        reduce(ax[left, marker, right], ax[right])
+        .with_sizes(marker=3)
+        .reduce_by((ax[marker], "max"), (ax[left], "sum"))
+    )
+    source = np.arange(30).reshape(3, 2, 5)
+    for position in (1, 2, 0, 1):
+        tensor = np.moveaxis(source, 0, position)
+        expected = source.max(axis=0).sum(axis=tuple(range(position)))
+        np.testing.assert_array_equal(op(tensor), expected)
+
+
+@pytest.mark.parametrize("failing_phase", ["first", "second"])
+def test_reduce_rejects_bad_intermediate_before_next_phase_and_recovers(
+    failing_phase: str,
+) -> None:
+    left, right = packs("left", "right")
+    marker, d = axes("marker", "d")
+    calls: list[str] = []
+
+    def first(tensor: NDArray, *, axis: tuple[int, ...]) -> NDArray:
+        calls.append("first")
+        result = tensor.sum(axis=axis)
+        return result[:1] if failing_phase == "first" and len(calls) == 1 else result
+
+    def second(tensor: NDArray, *, axis: tuple[int, ...]) -> NDArray:
+        calls.append("second")
+        result = tensor.sum(axis=axis)
+        return result[:1] if failing_phase == "second" and len(calls) == 2 else result
+
+    op = (
+        reduce(ax[left, marker, right, d], ax[left, right])
+        .with_sizes(marker=3)
+        .reduce_by((ax[marker], first), (ax[d], second))
+    )
+    tensor = np.arange(120).reshape(2, 3, 5, 4)
+    with pytest.raises(ExecutionError) as error:
+        op(tensor)
+    assert error.value.code == ErrorCode.INCONSISTENT_DIMS.value
+    failed_calls = ["first"] if failing_phase == "first" else ["first", "second"]
+    assert calls == failed_calls
+    np.testing.assert_array_equal(op(tensor), tensor.sum(axis=(1, 3)))
+    assert calls == [*failed_calls, "first", "second"]
+
+
+def test_reduce_preserves_only_needed_scalar_constraints() -> None:
+    a, b, n, d, j = axes("a", "b", "n", "d", "j")
+    dependent = reduce(ax[n, n + b, d], ax[d]).reduce_by(
+        (ax[n], "sum"), (ax[n + b], np.max)
+    )
+    independent = reduce(ax[a + b, n + n, d], ax[d]).reduce_by(
+        (ax[a + b], "sum"), (ax[n + n], np.max)
+    )
+    shared_name = reduce(ax[n + a + b, n + n, d], ax[d]).reduce_by(
+        (ax[n + a + b], "sum"), (ax[n + n], np.max)
+    )
+    for shape in ((5, 6, 3), (6, 8, 3), (5, 6, 3)):
+        tensor = np.arange(np.prod(shape)).reshape(shape)
+        expected = tensor.sum(axis=0).max(axis=0)
+        np.testing.assert_array_equal(dependent(tensor), expected)
+        np.testing.assert_array_equal(independent(tensor), expected)
+        np.testing.assert_array_equal(shared_name(tensor), expected)
+
+    coupled = reduce(ax[n + j, j + j, n + b, d], ax[d]).reduce_by(
+        (ax[n + j, j + j], "sum"), (ax[n + b], np.max)
+    )
+    values = np.arange(240).reshape(5, 4, 6, 2)
+    np.testing.assert_array_equal(coupled(values), values.sum(axis=(0, 1)).max(axis=0))
+
+    total = reduce(ax[a + b], ax[()])
+    np.testing.assert_array_equal(total(np.arange(6)), 15)
+
+
+@pytest.mark.skipif(torch is None, reason="torch is not installed")
+def test_reduce_pack_chain_preserves_torch_values_and_gradients() -> None:
+    assert torch is not None
+    left, right = packs("left", "right")
+    marker, d = axes("marker", "d")
+    op = (
+        reduce(ax[left, marker, right, d], ax[right, left])
+        .with_sizes(marker=3)
+        .reduce_by((ax[marker], "sum"), (ax[d], "sum"))
+    )
+    source = torch.arange(48, dtype=torch.float32).reshape(3, 2, 2, 4)
+    weights = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    for position in (0, 1, 2, 1):
+        tensor = source.movedim(0, position).detach().requires_grad_()
+        matrix = tensor.sum(dim=(position, 3))
+        expected = matrix.T if position == 1 else matrix
+        result = op(tensor)
+        torch.testing.assert_close(result, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(result, tensor, weights)[0],
+            torch.autograd.grad(expected, tensor, weights)[0],
+        )
 
 
 def test_reduce_ordered_phase_executes() -> None:
