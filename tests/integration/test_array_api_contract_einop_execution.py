@@ -1037,15 +1037,61 @@ def test_einop_reduce_by_callable_matches_reduce_plus_inflate_pipeline() -> None
     op = (
         einop(ax[b, c], ax[b, r])
         .with_sizes(r=2)
-        .reduce_by(lambda x, *, axis: np.sum(x, axis=axis))
+        .reduce_by(lambda x, *, axis: np.max(x, axis=axis))
     )
 
     tensor = np.arange(2 * 3).reshape(2, 3)
     result = op(tensor)
 
-    reduced = np.sum(tensor, axis=1)
+    reduced = np.max(tensor, axis=1)
     expected = np.broadcast_to(np.expand_dims(reduced, axis=1), (2, 2))
     np.testing.assert_array_equal(result, expected)
+
+
+def test_einop_expand_after_reduce_keeps_expression_identity() -> None:
+    n, d, j = axes("n", "d", "j")
+    append = einop(ax[n + n, d], ax[n + n, j]).with_sizes(j=2)
+    prepend = einop(ax[n + n, d], ax[j, n + n]).with_sizes(j=6).reduce_by("max")
+    standalone = repeat(ax[n + n], ax[j, n + n]).with_sizes(j=6)
+
+    for length in (6, 8, 6):
+        tensor = np.arange(length * 3).reshape(length, 3)
+        expected = np.repeat(tensor.sum(axis=1)[:, None], 2, axis=1)
+        np.testing.assert_array_equal(append(tensor), expected)
+        maxima = tensor.max(axis=1)
+        expected = np.broadcast_to(maxima, (6, length))
+        np.testing.assert_array_equal(prepend(tensor), expected)
+        np.testing.assert_array_equal(standalone(maxima), expected)
+
+
+def test_einop_expand_keeps_pack_split_after_ordered_reductions() -> None:
+    left, right = packs("left", "right")
+    marker, d, j = axes("marker", "d", "j")
+    op = (
+        einop(ax[left, marker, right, d], ax[j, right, left])
+        .with_sizes(marker=3, j=2)
+        .reduce_by((ax[marker], "sum"), (ax[d], np.max))
+    )
+    source = (np.arange(48).reshape(3, 2, 2, 4) * 11) % 29
+    matrix = source.sum(axis=0).max(axis=-1)
+    for position in (0, 1, 2, 1):
+        tensor = np.moveaxis(source, 0, position)
+        expected = matrix.T if position == 1 else matrix
+        np.testing.assert_array_equal(op(tensor), np.broadcast_to(expected, (2, 2, 2)))
+
+
+def test_einop_expand_can_use_a_size_bound_before_reduction() -> None:
+    n, d, j = axes("n", "d", "j")
+    op = einop(ax[n, n + d], ax[n + d, j]).with_sizes(j=2)
+    derived = einop(ax[n, d], ax[n, d + d])
+    for width in (3, 4, 3):
+        tensor = np.arange(2 * width).reshape(2, width)
+        np.testing.assert_array_equal(
+            op(tensor), np.repeat(tensor.sum(axis=0)[:, None], 2, axis=1)
+        )
+        np.testing.assert_array_equal(
+            derived(tensor), np.repeat(tensor.sum(axis=1)[:, None], width * 2, axis=1)
+        )
 
 
 def test_contract_dot_product_to_scalar_executes_with_numpy() -> None:

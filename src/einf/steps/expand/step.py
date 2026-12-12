@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from einf.axis import AxisTerms
 from einf.backend import (
     ArrayNamespace,
     BackendArrayOps,
@@ -9,6 +10,7 @@ from einf.backend.runtime import is_trusted_backend_array_ops
 from einf.diagnostics import ErrorCode, TensorOpError, ValidationError
 from einf.signature import Signature
 from einf.steps.base import RuntimeSpecializationContext, RuntimeStep
+from einf.steps.context import RuntimeExecutionContext
 from einf.steps.runtime import (
     FALLBACK_ELIGIBLE_BACKEND_ERRORS,
     runtime_output_has_shape,
@@ -20,6 +22,7 @@ from ..runtime import (
     bind_runtime_backend,
     coerce_step_outputs,
 )
+from .compile import compile_bound_expand
 from .model import ExpandSymbolicProgram
 from .runtime import (
     compile_expand_target_shape_evaluator,
@@ -111,10 +114,32 @@ class ExpandRuntimeStep(RuntimeStep[ExpandSymbolicProgram]):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExpandSymbolicStep(AxisSideSymbolicStep[ExpandSymbolicProgram]):
-    """Symbolic expand step."""
+    """Broadcast an operand to the requested output axes.
+
+    Parameters
+    ----------
+    lhs : AxisSide
+        Operand axes after any preceding permutation.
+    rhs : AxisSide
+        Output axes including inserted dimensions.
+    program : ExpandSymbolicProgram
+        Axis mapping and shape evaluators, if already available.
+    explicit_sizes_items : tuple[tuple[str, int], ...]
+        Size bindings of the enclosing operation.
+    name : str
+        Step label for plan rendering.
+    reduction_input : AxisTerms or None
+        Original terms when a reduction precedes shape-dependent expansion.
+
+    Raises
+    ------
+    ValueError
+        The step is not unary or the sides disagree with the program.
+    """
 
     program: ExpandSymbolicProgram
     name: str = "expand"
+    reduction_input: AxisTerms | None = None
 
     def __post_init__(self) -> None:
         AxisSideSymbolicStep.__post_init__(self)
@@ -135,7 +160,7 @@ class ExpandSymbolicStep(AxisSideSymbolicStep[ExpandSymbolicProgram]):
             dict(self.explicit_sizes_items)
         )
         program = self.program
-        if program.compiled is None:
+        if self.specialization_depends_on_input_shapes():
             input_shapes = context.input_shapes
             if len(input_shapes) != 1:
                 raise ValidationError(
@@ -148,12 +173,23 @@ class ExpandSymbolicStep(AxisSideSymbolicStep[ExpandSymbolicProgram]):
                     related=("expand specialization",),
                     data={"operation": "expand"},
                 )
-            solved = solve_expand_program_from_input_shape(
-                input_shape=input_shapes[0],
-                lhs_terms=self.program.lhs_terms,
-                rhs_terms=self.program.rhs_terms,
-                explicit_sizes=explicit_sizes,
-            )
+            if self.reduction_input is not None:
+                resolved = RuntimeExecutionContext.after_reduction(
+                    original_terms=self.reduction_input,
+                    input_shapes=input_shapes,
+                    signature=signature,
+                    explicit_sizes=dict(self.explicit_sizes_items),
+                )
+                solved = compile_bound_expand(
+                    resolved.lhs_terms[0], resolved.rhs_terms[0], resolved.axis_sizes
+                )
+            else:
+                solved = solve_expand_program_from_input_shape(
+                    input_shape=input_shapes[0],
+                    lhs_terms=self.program.lhs_terms,
+                    rhs_terms=self.program.rhs_terms,
+                    explicit_sizes=explicit_sizes,
+                )
             if solved is None:
                 raise ValidationError(
                     code=ErrorCode.INCONSISTENT_DIMS,
@@ -279,7 +315,7 @@ class ExpandSymbolicStep(AxisSideSymbolicStep[ExpandSymbolicProgram]):
 
     def specialization_depends_on_input_shapes(self) -> bool:
         """Return whether expand specialization depends on runtime input shapes."""
-        return self.program.compiled is None
+        return self.reduction_input is not None or self.program.compiled is None
 
 
 __all__ = [

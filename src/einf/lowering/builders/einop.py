@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from einf.axis import AxisSide, AxisTermBase, AxisTerms
 from einf.diagnostics import ErrorCode, ValidationError
 from einf.einop_layout import EinopLayoutNormalization
@@ -12,6 +14,9 @@ from einf.steps.einsum import (
     build_einsum_symbolic_program_from_equations,
     build_einsum_symbolic_program_from_sides,
 )
+from einf.steps.expand import ExpandSymbolicStep
+from einf.steps.permute import AxisPermuteSymbolicStep
+from einf.steps.reduce import ReduceSymbolicStep
 from einf.steps.tensor_map import TensorMapSymbolicProgram, TensorMapSymbolicStep
 
 from ..einop import (
@@ -228,9 +233,21 @@ def _build_layout_normalized_symbolic_plan(
             ),
             logical_reducer_plan,
         )
-    if any(
-        step.specialization_depends_on_input_shapes() for step in logical_plan.steps
-    ):
+    logical_steps: list[SymbolicStep[StepProgram]] = []
+    for step in logical_plan.steps:
+        if not step.specialization_depends_on_input_shapes():
+            logical_steps.append(step)
+            continue
+        if (
+            isinstance(
+                step, (ReduceSymbolicStep, AxisPermuteSymbolicStep, ExpandSymbolicStep)
+            )
+            and logical.input_arity == 1
+            and step.reduction_input == logical.inputs[0]
+        ):
+            # Specialization sees the physical input, before the layout reshape.
+            logical_steps.append(replace(step, reduction_input=requested.inputs[0]))
+            continue
         raise ValidationError(
             code=ErrorCode.AMBIGUOUS_DIMS,
             message=(
@@ -249,13 +266,14 @@ def _build_layout_normalized_symbolic_plan(
     return SymbolicPlan(
         source=source,
         kind="layout_normalized",
-        steps=(*input_steps, *logical_plan.steps, *output_steps),
+        steps=(*input_steps, *logical_steps, *output_steps),
     )
 
 
 def _build_reduce_repeat_symbolic_plan(
     *,
     source: LoweringSignature,
+    reducer_plan: ReducerPlan | None,
 ) -> SymbolicPlan | None:
     """Build one `reduce -> repeat` symbolic plan for unary signatures."""
     lhs = source.signature.inputs
@@ -275,7 +293,7 @@ def _build_reduce_repeat_symbolic_plan(
                 explicit_sizes_items=explicit_sizes_items,
             )
         ),
-        None,
+        reducer_plan,
     )
     repeat_plan = build_repeat_symbolic_plan(
         IRProgram.from_source(
@@ -287,10 +305,20 @@ def _build_reduce_repeat_symbolic_plan(
         ),
         None,
     )
+    steps = [*reduce_plan.steps, *repeat_plan.steps]
+    expand = steps[-1]
+    if isinstance(expand, ExpandSymbolicStep):
+        inherited_names = (
+            rhs.axis_names() & lhs.axis_names()
+        ) - repeated_lhs.axis_names()
+        if expand.program.compiled is None or not inherited_names.issubset(
+            dict(explicit_sizes_items)
+        ):
+            steps[-1] = replace(expand, reduction_input=lhs[0])
     return SymbolicPlan(
         source=source,
         kind="reduce_repeat",
-        steps=(*reduce_plan.steps, *repeat_plan.steps),
+        steps=tuple(steps),
     )
 
 
@@ -355,6 +383,7 @@ def _build_selected_einop_symbolic_plan(
         elif route is EinopPrimitiveRoute.REDUCE_REPEAT:
             reduce_repeat_plan = _build_reduce_repeat_symbolic_plan(
                 source=source,
+                reducer_plan=reducer_plan,
             )
             if reduce_repeat_plan is None:
                 raise ValueError("reduce-repeat einop lowering must be unary")

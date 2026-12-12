@@ -1,4 +1,5 @@
 from einf.axis import AxisTerms, ScalarAxisTerms, expand_products_for_terms
+from einf.axis.matching import resolve_axis_permutation
 from einf.diagnostics import ErrorCode, ValidationError
 from einf.ir import IRProgram, LoweringSignature
 from einf.plans.symbolic import SymbolicPlan
@@ -27,36 +28,6 @@ from einf.steps.reshape import (
 )
 
 
-def _resolve_expanded_permutation(
-    *,
-    expanded_lhs_terms: AxisTerms,
-    expanded_rhs_terms: AxisTerms,
-) -> tuple[int, ...] | None:
-    """Resolve rhs->lhs bijection over expanded unary terms."""
-    lhs_term_to_index: dict[str, int] = {}
-    for lhs_index, lhs_term in enumerate(expanded_lhs_terms):
-        lhs_token = lhs_term.stable_token()
-        if lhs_token in lhs_term_to_index:
-            return None
-        lhs_term_to_index[lhs_token] = lhs_index
-
-    used_lhs_indices: set[int] = set()
-    permutation: list[int] = []
-    for rhs_term in expanded_rhs_terms:
-        rhs_token = rhs_term.stable_token()
-        lhs_index = lhs_term_to_index.get(rhs_token)
-        if lhs_index is None:
-            return None
-        if lhs_index in used_lhs_indices:
-            return None
-        used_lhs_indices.add(lhs_index)
-        permutation.append(lhs_index)
-
-    if len(used_lhs_indices) != len(expanded_lhs_terms):
-        return None
-    return tuple(permutation)
-
-
 def _build_unary_rearrange_plan(
     *,
     source: LoweringSignature,
@@ -75,10 +46,7 @@ def _build_unary_rearrange_plan(
     expanded_rhs_terms = AxisTerms(
         tuple(expand_products_for_terms(ScalarAxisTerms.from_spec(rhs_terms)))
     )
-    permutation = _resolve_expanded_permutation(
-        expanded_lhs_terms=expanded_lhs_terms,
-        expanded_rhs_terms=expanded_rhs_terms,
-    )
+    permutation = resolve_axis_permutation(expanded_lhs_terms, expanded_rhs_terms)
 
     if expanded_lhs_terms == lhs_terms and expanded_rhs_terms == rhs_terms:
         if permutation is None:

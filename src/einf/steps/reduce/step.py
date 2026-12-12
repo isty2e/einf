@@ -15,7 +15,7 @@ from einf.steps.base import (
     SymbolicProgram,
     UnaryRuntimeProgram,
 )
-from einf.steps.context import build_runtime_execution_context
+from einf.steps.context import RuntimeExecutionContext, build_runtime_execution_context
 from einf.steps.runtime import (
     backend_specialization_error,
     validate_runtime_output_shape,
@@ -25,6 +25,7 @@ from einf.tensor_types import TensorLike
 from ..base import AxisSideSymbolicStep
 from .build import (
     ReduceAxesResolver,
+    ReduceCompiledProgram,
     build_reduce_compiled_program,
 )
 from .runtime import (
@@ -219,7 +220,40 @@ class DynamicReduceRuntimeProgram(ReduceRuntimeProgram):
             explicit_sizes=self.explicit_sizes,
         )
 
-        plan = build_reduce_compiled_program(
+        plan = self.compile_phase(context)
+        output = plan.compiled_reducer.apply(
+            tensor=tensor,
+            axes=plan.axes,
+            context=self.runtime_binding.context,
+        )
+        _validate_reduce_output_shape(
+            tensor=output,
+            terms=context.rhs_terms[0],
+            axis_sizes=context.axis_sizes,
+        )
+        return output
+
+    def compile_phase(
+        self, context: RuntimeExecutionContext, /
+    ) -> ReduceCompiledProgram:
+        """Bind the reducer to the expanded input positions of this phase.
+
+        Parameters
+        ----------
+        context : RuntimeExecutionContext
+            Bindings for this phase's input and output terms.
+
+        Returns
+        -------
+        ReduceCompiledProgram
+            Reducer invocation and the ordered axes it consumes.
+
+        Raises
+        ------
+        ValidationError
+            The reducer or the declared phase output is invalid.
+        """
+        return build_reduce_compiled_program(
             lhs_terms=context.lhs_terms[0],
             expected_output_terms=context.rhs_terms[0],
             axis_sizes=context.axis_sizes,
@@ -230,18 +264,24 @@ class DynamicReduceRuntimeProgram(ReduceRuntimeProgram):
             runtime_binding=self.runtime_binding,
         )
 
-        output = plan.compiled_reducer.apply(
-            tensor=tensor,
-            axes=plan.axes,
-            context=self.runtime_binding.context,
-        )
 
-        _validate_reduce_output_shape(
-            tensor=output,
-            terms=context.rhs_terms[0],
-            axis_sizes=context.axis_sizes,
+@dataclass(frozen=True, slots=True)
+class _BoundReduceRuntimeProgram(ReduceRuntimeProgram):
+    """A phase whose positions were established before an earlier reduction."""
+
+    plan: ReduceCompiledProgram
+    runtime_context: ReducerRuntimeContext
+    expected_shape: tuple[int, ...]
+
+    def run_unary(self, tensor: TensorLike, /) -> TensorLike:
+        output = self.plan.compiled_reducer.apply(
+            tensor=tensor,
+            axes=self.plan.axes,
+            context=self.runtime_context,
         )
-        return output
+        return validate_runtime_output_shape(
+            output, self.expected_shape, operation="reduce"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,10 +311,32 @@ class ReduceRuntimeStep(RuntimeStep[ReduceRuntimeProgram]):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReduceSymbolicStep(AxisSideSymbolicStep[ReduceSymbolicProgram]):
-    """Unary symbolic reduce primitive step."""
+    """Reduce the axes selected for one phase.
+
+    Parameters
+    ----------
+    lhs : AxisSide
+        Operand axes at the start of this phase.
+    rhs : AxisSide
+        Surviving axes in input order.
+    program : ReduceSymbolicProgram
+        Phase signature, reducer and selected terms.
+    explicit_sizes_items : tuple[tuple[str, int], ...]
+        Size bindings of the enclosing operation.
+    name : str
+        Step label for plan rendering.
+    reduction_input : AxisTerms or None
+        Original input terms when an earlier phase removes a needed binding.
+
+    Raises
+    ------
+    ValueError
+        The step is not unary or the sides disagree with the program.
+    """
 
     program: ReduceSymbolicProgram
     name: str = "reduce"
+    reduction_input: AxisTerms | None = None
 
     def __post_init__(self) -> None:
         AxisSideSymbolicStep.__post_init__(self)
@@ -284,6 +346,16 @@ class ReduceSymbolicStep(AxisSideSymbolicStep[ReduceSymbolicProgram]):
             raise ValueError("reduce program lhs does not match step lhs")
         if self.program.signature.outputs != self.rhs:
             raise ValueError("reduce program rhs does not match step rhs")
+
+    def specialization_depends_on_input_shapes(self) -> bool:
+        """Indicate whether specialization needs the original input shape.
+
+        Returns
+        -------
+        bool
+            True if this phase inherits bindings from an earlier reduction.
+        """
+        return self.reduction_input is not None
 
     def specialize(
         self,
@@ -335,13 +407,29 @@ class ReduceSymbolicStep(AxisSideSymbolicStep[ReduceSymbolicProgram]):
             runtime_binding=runtime_binding,
         )
         if runtime_program is None:
-            runtime_program = DynamicReduceRuntimeProgram(
+            dynamic = DynamicReduceRuntimeProgram(
                 signature=self.program.signature,
                 explicit_sizes=explicit_sizes,
                 reduce_axes=self.program.reduce_axes,
                 reducer=self.program.reducer,
                 runtime_binding=runtime_binding,
             )
+            runtime_program = dynamic
+            if self.reduction_input is not None:
+                resolved = RuntimeExecutionContext.after_reduction(
+                    original_terms=self.reduction_input,
+                    input_shapes=context.input_shapes,
+                    signature=self.program.signature,
+                    explicit_sizes=dict(self.explicit_sizes_items),
+                )
+                runtime_program = _BoundReduceRuntimeProgram(
+                    plan=dynamic.compile_phase(resolved),
+                    runtime_context=runtime_context,
+                    expected_shape=tuple(
+                        term_size(term, resolved.axis_sizes)
+                        for term in iter(resolved.rhs_terms[0])
+                    ),
+                )
 
         return ReduceRuntimeStep(
             name=self.name,
