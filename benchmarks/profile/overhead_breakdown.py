@@ -156,10 +156,12 @@ STAGE_TARGETS: dict[str, tuple[str, ...]] = {
         "einf.solver.api.solve_dimensions",
         "einf.solver.solve_dimensions",
         "einf.steps.context.solve_dimensions",
+        "einf.steps.context.resolve_dimensions",
         "einf.steps.expand.solve.solve_dimensions",
     ),
     "normalize_context": (
         "einf.steps.context.build_runtime_execution_context",
+        "einf.steps.context._context_from_bindings",
         "einf.steps.context.expand_pack_terms",
     ),
     "backend_checks": (

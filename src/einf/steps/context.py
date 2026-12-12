@@ -12,6 +12,9 @@ from einf.axis import (
 from einf.diagnostics import ErrorCode, ValidationError
 from einf.signature import Signature
 from einf.solver import solve_dimensions
+from einf.solver.api import resolve_dimensions
+from einf.solver.equations import DimSolveResult
+from einf.solver.search import DimensionAmbiguity
 from einf.tensor_types import TensorLike
 
 
@@ -75,22 +78,20 @@ class RuntimeExecutionContext:
         terms, shape = next(constraints)
         while True:
             source = Signature(inputs=(terms,), outputs=signature.outputs)
-            try:
-                resolved = build_runtime_execution_context(
-                    signature=source,
-                    tensors=(),
-                    input_shapes=(shape,),
-                    explicit_sizes=source.filter_explicit_sizes(explicit_sizes),
-                )
-            except ValidationError as error:
-                if error.code != ErrorCode.AMBIGUOUS_DIMS:
-                    raise
-                additional = next(constraints, None)
-                if additional is None:
-                    raise
-                terms, shape = additional
-            else:
+            result = resolve_dimensions(
+                source,
+                input_shapes=(shape,),
+                explicit_sizes=source.filter_explicit_sizes(explicit_sizes),
+            )
+            if not isinstance(result, DimensionAmbiguity):
                 break
+
+            additional = next(constraints, None)
+            if additional is None:
+                raise result.error()
+            terms, shape = additional
+
+        resolved = _context_from_bindings(source, result)
         surviving = expand_pack_terms(
             signature.inputs[0], resolved.pack_sizes, resolved.axis_sizes
         )
@@ -201,7 +202,12 @@ def build_runtime_execution_context(
         input_shapes=normalized_input_shapes,
         explicit_sizes=explicit_sizes,
     )
+    return _context_from_bindings(signature, solved)
 
+
+def _context_from_bindings(
+    signature: Signature, solved: DimSolveResult
+) -> RuntimeExecutionContext:
     axis_sizes = dict(solved.axis_sizes)
     _validate_internal_pack_axis_collisions(
         axis_sizes=axis_sizes,

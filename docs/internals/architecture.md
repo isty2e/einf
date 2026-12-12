@@ -103,6 +103,17 @@ Step-consumed context and scoring helpers live under `steps/`:
 - `steps/scoring.py`: primitive shape/scoring helpers used by concrete steps.
 - `plans/scoring.py`: plan-level `SymbolicPlanScore` only.
 
+#### When a step needs concrete sizes
+
+An input dimension of 6 satisfies `n + d` even if neither size is known.
+`validate_dimensions` accepts it. A step that needs to split the dimension
+calls `solve_dimensions`, which requires a unique assignment.
+
+Both checks can reuse a unique solution from the eager cache. The key
+includes the signature, all input shapes, and explicit sizes. On a miss,
+each check starts its own search. A successful feasibility check alone
+never populates the cache.
+
 #### Axis bindings after a reduction
 
 Consider `reduce(ax[left, marker, right], ax[right, left]).with_sizes(marker=3)`,
@@ -117,6 +128,13 @@ later expression, then binds positions in the order the step receives them.
 The cache key includes the original shape for those steps. Fixed permutations
 and reductions with fixed axis positions can still share a runner across shapes.
 Each reduction checks its actual output before the next step runs.
+
+When the input has no packs, specialization first tries to solve without
+the expressions removed by the reduction. If the result is ambiguous, it
+brings back linked equations from the original input. For example, `n + d = 6`
+becomes unique once `n + j = 5` and `j + j = 4` establish that `n = 3`.
+Only ambiguity calls for more constraints. Inconsistent dimensions and
+exhausted search budgets stop the search immediately.
 
 ### RuntimeStep
 
